@@ -1,0 +1,24 @@
+[project]
+name = "orca-duet-bridge-tests"
+version = "0.1.0"
+description = "External test suite for the orca-bridge Rust binaries"
+requires-python = ">=3.14"
+dependencies = [
+    "mcp>=1.9",
+]
+
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "websockets>=17.4",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+
+[tool.uv]
+package = false
