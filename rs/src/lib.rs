@@ -5,5 +5,7 @@
 //! approved proposal into an action lives only in the `orca-bridge-ctl` binary.
 
 pub mod config;
+pub mod history;
 pub mod redact;
 pub mod state;
+pub mod store;
