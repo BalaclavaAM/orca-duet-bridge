@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rs
+
+      - name: Build
+        working-directory: rs
+        run: cargo build --release --locked
+
+      - name: Unit tests
+        working-directory: rs
+        run: cargo test --release --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+
+      - name: Install the relay's toolchain
+        working-directory: relay
+        run: npm ci --no-audit --no-fund
+
+      - uses: astral-sh/setup-uv@v5
+
+      # The suite drives the release binaries from the outside against a fake
+      # Orca and the Worker running locally; it needs no secrets and no network
+      # beyond localhost.
+      - name: External test suite
+        env:
+          ORCA_BRIDGE_BIN_DIR: ${{ github.workspace }}/rs/target/release
+        run: uv run pytest tests -q

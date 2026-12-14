@@ -164,7 +164,18 @@ RELAY_BASE = f"http://127.0.0.1:{RELAY_PORT}"
 RELAY_URL = f"{RELAY_BASE}/mcp"
 CONNECTOR_TOKEN = "connector-" + "c" * 30
 AGENT_TOKEN = "agent-" + "a" * 30
-NODE_BIN = sorted((Path.home() / ".local/share/fnm/node-versions").glob("*/installation/bin"))[-1]
+
+
+def _node_bin() -> Path:
+    """Directory holding `node`: the PATH if it is there, else the newest fnm install."""
+    import shutil
+    found = shutil.which("node")
+    if found:
+        return Path(found).parent
+    return sorted((Path.home() / ".local/share/fnm/node-versions").glob("*/installation/bin"))[-1]
+
+
+NODE_BIN = _node_bin()
 
 
 def _healthy(base: str) -> bool:
