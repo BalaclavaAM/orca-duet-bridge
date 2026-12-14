@@ -1,0 +1,11 @@
+{
+  "name": "orca-bridge",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }]
+  // Secrets (set with `wrangler secret put`): CONNECTOR_TOKEN, AGENT_TOKEN
+}
