@@ -17,6 +17,8 @@ struct Cli {
 enum Cmd {
     /// Servidor MCP (lo corre systemd)
     Serve,
+    /// Conexión saliente al relay en la nube (lo corre systemd)
+    Relay,
     /// Guarda la foto del estado actual
     Snapshot,
     /// Indexa transcripciones nuevas
@@ -31,6 +33,7 @@ enum Cmd {
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Serve => server::serve().await?,
+        Cmd::Relay => orca_bridge::relay::run().await?,
         Cmd::Snapshot => {
             let d = state::write_snapshot().await?;
             println!("{}: {} workspaces", if d.live { "en-vivo" } else { "foto-previa" }, d.workspaces.len());
