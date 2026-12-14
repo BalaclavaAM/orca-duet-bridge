@@ -8,5 +8,6 @@ pub mod config;
 pub mod history;
 pub mod queue;
 pub mod redact;
+pub mod server;
 pub mod state;
 pub mod store;

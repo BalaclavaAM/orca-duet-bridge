@@ -1,0 +1,49 @@
+//! Network-facing binary: serve | snapshot | index | token.
+//! It contains no code that can approve or execute a proposal.
+
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use orca_bridge::{config, history, server, state};
+
+#[derive(Parser)]
+#[command(name = "orca-bridge", version, about = "Puente entre Orca (local) y Claude Duet")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Servidor MCP (lo corre systemd)
+    Serve,
+    /// Guarda la foto del estado actual
+    Snapshot,
+    /// Indexa transcripciones nuevas
+    Index,
+    /// Muestra el token del conector
+    Token,
+    /// Lee texto por stdin y lo imprime sin secretos
+    Redact,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Serve => server::serve().await?,
+        Cmd::Snapshot => {
+            let d = state::write_snapshot().await?;
+            println!("{}: {} workspaces", if d.live { "en-vivo" } else { "foto-previa" }, d.workspaces.len());
+        }
+        Cmd::Index => {
+            let s = tokio::task::spawn_blocking(|| history::index(Duration::from_secs(120))).await??;
+            println!("files={} messages={} complete={} skipped={}", s.files, s.messages, s.complete, s.skipped);
+        }
+        Cmd::Token => println!("{}", config::token()?),
+        Cmd::Redact => {
+            let text = std::io::read_to_string(std::io::stdin())?;
+            print!("{}", orca_bridge::redact::clean(&text, None));
+        }
+    }
+    Ok(())
+}
