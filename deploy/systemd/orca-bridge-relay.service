@@ -1,0 +1,12 @@
+[Unit]
+Description=Orca bridge relay agent (outbound connection to the cloud relay)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/orca-bridge relay
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

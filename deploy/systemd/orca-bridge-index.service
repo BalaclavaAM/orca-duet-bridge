@@ -1,0 +1,7 @@
+[Unit]
+Description=Orca bridge index
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=%h/.local/bin/orca-bridge index

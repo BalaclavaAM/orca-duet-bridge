@@ -1,0 +1,10 @@
+[Unit]
+Description=Orca bridge state snapshot every 2 min
+
+[Timer]
+OnStartupSec=20s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

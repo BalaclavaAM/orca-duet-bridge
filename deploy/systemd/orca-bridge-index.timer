@@ -1,0 +1,9 @@
+[Unit]
+Description=Orca bridge history index every 10 min
+
+[Timer]
+OnStartupSec=60s
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Orca bridge (MCP server for Duet, localhost only)
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/orca-bridge serve
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
