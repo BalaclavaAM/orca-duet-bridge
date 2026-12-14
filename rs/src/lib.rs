@@ -5,3 +5,4 @@
 //! approved proposal into an action lives only in the `orca-bridge-ctl` binary.
 
 pub mod config;
+pub mod redact;
