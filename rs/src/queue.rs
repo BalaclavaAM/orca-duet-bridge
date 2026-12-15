@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::{self, MAX_BODY, MAX_PENDING, MAX_TITLE, PROPOSAL_TTL_DAYS},
-    redact::clean,
+    redact::{inline, strip_controls},
 };
 
 const SCHEMA: &str = "
@@ -70,6 +70,33 @@ fn row(r: &Row) -> rusqlite::Result<Proposal> {
     })
 }
 
+/// Text as it is stored, shown and handed to an agent: no control or invisible
+/// characters, no box-drawing characters (they are the gutter of the approval
+/// screen), and no runs of blank lines that could push text out of sight.
+pub fn tidy_body(s: &str) -> String {
+    let clean: String = strip_controls(s, true)
+        .chars()
+        .map(|c| match c {
+            '\u{2500}'..='\u{259F}' | '\u{FFE8}' | '\u{FF5C}' | '\u{00A6}' | '\u{01C0}' | '\u{2223}' | '\u{23B8}' | '\u{23B9}'
+            | '\u{23D0}' | '\u{2758}'..='\u{275A}' | '\u{FE31}' | '\u{FE32}' | '\u{1FB70}'..='\u{1FB75}' => '|',
+            c => c,
+        })
+        .collect();
+    let mut out: Vec<&str> = Vec::new();
+    for l in clean.lines().map(str::trim_end) {
+        if l.trim().is_empty() && out.last().is_none_or(|p| p.trim().is_empty()) {
+            continue;
+        }
+        out.push(l);
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// One printable line.
+pub fn tidy_line(s: &str) -> String {
+    norm(&tidy_body(&strip_controls(s, false)))
+}
+
 fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -86,9 +113,11 @@ pub fn propose(
     idempotency_key: Option<&str>,
     source: &str,
 ) -> Result<(Proposal, bool), ProposeError> {
-    let title = cut(&norm(title), MAX_TITLE);
-    let body = cut(body.trim(), MAX_BODY);
-    let project = project.map(|p| cut(&norm(p), 80)).filter(|p| !p.is_empty());
+    // Stored text is what a human later reads on a terminal and what an agent
+    // may receive as a prompt: no control, bidi or invisible characters.
+    let title = cut(&tidy_line(title), MAX_TITLE);
+    let body = tidy_body(&cut(&tidy_body(body), MAX_BODY));
+    let project = project.map(|p| cut(&tidy_line(p), 80)).filter(|p| !p.is_empty());
     if title.is_empty() || body.is_empty() {
         return Err(ProposeError::Invalid("title y details son obligatorios"));
     }
@@ -101,10 +130,7 @@ pub fn propose(
 
     let mut c = db()?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "UPDATE proposals SET status='expired', decided=?1 WHERE status='pending' AND created < ?2",
-        params![now, now - PROPOSAL_TTL_DAYS * 86_400.0],
-    )?;
+    expire(&tx)?;
     let existing =
         tx.query_row(&format!("SELECT {COLS} FROM proposals WHERE idem=?1"), [&idem], row).optional()?;
     if let Some(p) = existing {
@@ -125,8 +151,18 @@ pub fn propose(
     Ok((p, false))
 }
 
+/// Pending proposals nobody decided in time stop being approvable.
+pub fn expire(c: &Connection) -> rusqlite::Result<usize> {
+    let now = config::now_secs();
+    c.execute(
+        "UPDATE proposals SET status='expired', decided=?1 WHERE status='pending' AND created < ?2",
+        params![now, now - PROPOSAL_TTL_DAYS * 86_400.0],
+    )
+}
+
 pub fn listing(status: Option<&str>, limit: i64) -> anyhow::Result<Vec<Proposal>> {
     let c = db()?;
+    expire(&c)?;
     let mut st = c.prepare(&format!(
         "SELECT {COLS} FROM proposals WHERE (?1 IS NULL OR status=?1) ORDER BY created DESC LIMIT ?2"
     ))?;
@@ -146,6 +182,6 @@ pub fn when(secs: f64) -> String {
 
 /// What the cloud side may see about a proposal: its status, never execution output.
 pub fn public_view(p: &Proposal) -> String {
-    let project = p.project.as_ref().map(|x| format!(" · {}", clean(x, Some(80)))).unwrap_or_default();
-    format!("{} · {} · {} · {}{}", p.id, p.status, when(p.created), clean(&p.title, Some(100)), project)
+    let project = p.project.as_ref().map(|x| format!(" · {}", inline(x, 80))).unwrap_or_default();
+    format!("{} · {} · {} · {}{}", p.id, inline(&p.status, 20), when(p.created), inline(&p.title, 100), project)
 }

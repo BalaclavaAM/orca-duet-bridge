@@ -114,6 +114,33 @@ pub fn owner() -> String {
         .clone()
 }
 
+/// Which sessions the history index may hold, by working directory. Set
+/// `ORCA_BRIDGE_INDEX_ROOTS` (colon-separated absolute prefixes) or write one
+/// prefix per line to `<data dir>/index.roots`. With nothing configured, only
+/// sessions that ran under `~/orca/workspaces/` are indexed.
+pub fn index_roots() -> Vec<String> {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let raw = env::var("ORCA_BRIDGE_INDEX_ROOTS")
+                .ok()
+                .map(|v| v.replace(':', "\n"))
+                .or_else(|| fs::read_to_string(data_dir().join("index.roots")).ok())
+                .unwrap_or_default();
+            raw.lines().map(|l| l.trim().trim_end_matches('/').to_string()).filter(|l| l.starts_with('/')).collect()
+        })
+        .clone()
+}
+
+pub fn indexable(cwd: &str) -> bool {
+    let roots = index_roots();
+    if roots.is_empty() {
+        let default = home().join("orca/workspaces");
+        return std::path::Path::new(cwd).starts_with(&default) && std::path::Path::new(cwd) != default;
+    }
+    roots.iter().any(|r| cwd == r || cwd.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/')))
+}
+
 pub fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

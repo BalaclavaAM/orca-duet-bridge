@@ -17,7 +17,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{config, redact::clean};
+use crate::{config, redact::inline};
 
 const ATTENTION: &[&str] =
     &["waiting", "blocked", "needs-input", "needs_input", "permission", "question", "error", "failed"];
@@ -112,10 +112,10 @@ fn workspace(w: &Value) -> Workspace {
                 .map(|a| {
                     let topic = if s(a, "conversationName").is_empty() { s(a, "taskTitle") } else { s(a, "conversationName") };
                     Agent {
-                        agent: s(a, "agentType"),
-                        state: s(a, "state").to_lowercase(),
-                        topic: clean(&topic, Some(100)),
-                        last_message: clean(&s(a, "lastAssistantMessage"), Some(220)),
+                        agent: inline(&s(a, "agentType"), 30),
+                        state: inline(&s(a, "state"), 30).to_lowercase(),
+                        topic: inline(&topic, 100),
+                        last_message: inline(&s(a, "lastAssistantMessage"), 220),
                         updated_ms: a["updatedAt"].as_i64().unwrap_or(0),
                     }
                 })
@@ -124,8 +124,8 @@ fn workspace(w: &Value) -> Workspace {
         .unwrap_or_default();
     let pr = w.get("linkedPR").filter(|p| p.is_object()).map(|p| Pr {
         number: p["number"].as_i64().unwrap_or(0),
-        state: s(p, "state"),
-        title: clean(&s(p, "title"), Some(120)),
+        state: inline(&s(p, "state"), 20),
+        title: inline(&s(p, "title"), 120),
     });
     let unread = w["unread"].as_bool().unwrap_or(false);
     let name = if s(w, "displayName").is_empty() {
@@ -135,15 +135,15 @@ fn workspace(w: &Value) -> Workspace {
     };
     let last_ms = agents.iter().map(|a| a.updated_ms).chain([w["lastActivityAt"].as_i64().unwrap_or(0)]).max().unwrap_or(0);
     Workspace {
-        project: clean(&s(w, "repo"), Some(80)),
-        name: clean(&name, Some(100)),
+        project: inline(&s(w, "repo"), 80),
+        name: inline(&name, 100),
         branch: match s(w, "branch").trim_start_matches("refs/heads/") {
             "" | "HEAD" => "HEAD suelto".to_string(),
-            b => clean(b, Some(120)),
+            b => inline(b, 120),
         },
         main: w["isMainWorktree"].as_bool().unwrap_or(false),
         pr,
-        status: s(w, "workspaceStatus"),
+        status: inline(&s(w, "workspaceStatus"), 40),
         unread,
         needs_attention: unread || agents.iter().any(|a| ATTENTION.contains(&a.state.as_str())),
         working: agents.iter().any(|a| WORKING.contains(&a.state.as_str())),
@@ -325,6 +325,7 @@ pub async fn write_snapshot() -> anyhow::Result<Arc<Snapshot>> {
     for (path, body) in [(config::snapshot_json(), serde_json::to_string(&*d)?), (config::snapshot_md(), now_summary(&d))] {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, body)?;
+        fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         fs::rename(&tmp, &path)?;
     }
     Ok(d)

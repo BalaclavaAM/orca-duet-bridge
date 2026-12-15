@@ -1,6 +1,6 @@
 //! SQLite open that tolerates several processes starting at once.
 
-use std::{path::Path, thread::sleep, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, thread::sleep, time::Duration};
 
 use rusqlite::{Connection, ErrorCode};
 
@@ -32,6 +32,12 @@ pub fn open(path: &Path, schema: &str, full_sync: bool) -> anyhow::Result<Connec
             }
             Err(e) => return Err(e.into()),
         }
+    }
+    // The directory is already 0700; keep the files private on their own too.
+    for suffix in ["", "-wal", "-shm"] {
+        let mut f = path.as_os_str().to_owned();
+        f.push(suffix);
+        let _ = fs::set_permissions(Path::new(&f), fs::Permissions::from_mode(0o600));
     }
     if full_sync {
         c.pragma_update(None, "synchronous", "FULL")?;

@@ -27,6 +27,8 @@ enum Cmd {
     Token,
     /// Lee texto por stdin y lo imprime sin secretos
     Redact,
+    /// Imprime las herramientas e instrucciones que el relay publica (relay/src/manifest.json)
+    Manifest,
 }
 
 #[tokio::main]
@@ -43,6 +45,13 @@ async fn main() -> anyhow::Result<()> {
             println!("files={} messages={} complete={} skipped={}", s.files, s.messages, s.complete, s.skipped);
         }
         Cmd::Token => println!("{}", config::token()?),
+        Cmd::Manifest => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instructions": server::instructions_for("{owner}"),
+                "tools": server::tool_list(),
+            }))?
+        ),
         Cmd::Redact => {
             let text = std::io::read_to_string(std::io::stdin())?;
             print!("{}", orca_bridge::redact::clean(&text, None));

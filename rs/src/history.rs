@@ -1,8 +1,9 @@
 //! Searchable history: "what was decided about X".
 //!
-//! A local FTS5 index over the human-readable turns of agent transcripts. Tool
-//! calls, tool output and request bodies are never indexed, and text is
-//! redacted *before* it is stored, so the index itself holds no secrets.
+//! A local FTS5 index over the human-readable turns of agent transcripts from
+//! the configured project directories. Tool calls, tool and shell output,
+//! compaction summaries and request bodies are not indexed, and text is
+//! redacted *before* it is stored.
 
 use std::{
     collections::HashMap,
@@ -18,8 +19,11 @@ use serde_json::Value;
 
 use crate::{
     config,
-    redact::{clean, truncate},
+    redact::{clean, inline},
 };
+
+/// Bump when what gets indexed changes: the index is rebuilt from the transcripts.
+const INDEX_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER NOT NULL, mtime REAL NOT NULL);
@@ -31,7 +35,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS msgs USING fts5(
 static WANTED: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new(r#""type"\s*:\s*"(?:user|assistant|ai-title)""#).unwrap());
 static NOISE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<system-reminder\b.*?</system-reminder>|<command-name\b.*?</command-name>|<local-command-stdout\b.*?</local-command-stdout>|<task-notification\b.*?</task-notification>").unwrap()
+    Regex::new(r"(?s)<system-reminder\b.*?</system-reminder>|<command-name\b.*?</command-name>|<local-command-std(?:out|err)\b.*?</local-command-std(?:out|err)>|<local-command-caveat\b.*?</local-command-caveat>|<bash-(?:input|stdout|stderr)\b.*?</bash-(?:input|stdout|stderr)>|<task-notification\b.*?</task-notification>|<(?:bash-stdout|bash-stderr|local-command-stdout)\b.*\z").unwrap()
 });
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w\-]{2,}").unwrap());
 static WORKSPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/orca/workspaces/([^/]+)/([^/]+)").unwrap());
@@ -68,11 +72,17 @@ pub struct IndexStats {
 pub fn index(budget: Duration) -> anyhow::Result<IndexStats> {
     config::ensure_dirs()?;
     // One indexer at a time: the timer and a manual run must not interleave.
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(config::data_dir().join("index.lock"))?;
+    let lock_path = config::data_dir().join("index.lock");
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
     if lock.try_lock().is_err() {
         return Ok(IndexStats { skipped: true, complete: false, ..Default::default() });
     }
     let c = db()?;
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? != INDEX_VERSION {
+        c.execute_batch("DELETE FROM msgs; DELETE FROM sessions; DELETE FROM files;")?;
+        c.pragma_update(None, "user_version", INDEX_VERSION)?;
+    }
     let deadline = Instant::now() + budget;
     let cutoff = config::now_secs() - config::history_days() as f64 * 86_400.0;
     let mut stats = IndexStats { complete: true, ..Default::default() };
@@ -128,7 +138,11 @@ pub fn index(budget: Duration) -> anyhow::Result<IndexStats> {
                 Some("user") | Some("assistant") => {}
                 _ => continue,
             }
-            if j["isMeta"] == true || j["isSidechain"] == true {
+            if j["isMeta"] == true || j["isSidechain"] == true || j["isCompactSummary"] == true {
+                continue;
+            }
+            // Only sessions from the configured project directories.
+            if !j["cwd"].as_str().is_some_and(config::indexable) {
                 continue;
             }
             let text = text_of(&j);
@@ -156,7 +170,7 @@ pub fn index(budget: Duration) -> anyhow::Result<IndexStats> {
         tx.execute(
             "INSERT INTO sessions(session, title, cwd, last_ts) VALUES(?1,?2,?3,?4) ON CONFLICT(session) DO UPDATE SET
              title=COALESCE(excluded.title, title), cwd=COALESCE(excluded.cwd, cwd), last_ts=COALESCE(excluded.last_ts, last_ts)",
-            params![session, title.map(|t| clean(&t, Some(120))), cwd, last_ts],
+            params![session, title.map(|t| inline(&t, 120)), cwd, last_ts],
         )?;
         tx.commit()?;
         stats.files += 1;
@@ -168,9 +182,9 @@ pub fn index(budget: Duration) -> anyhow::Result<IndexStats> {
 fn place(cwd: Option<&str>) -> String {
     let Some(cwd) = cwd else { return "?".into() };
     if let Some(m) = WORKSPACE.captures(cwd) {
-        return format!("{} / {}", &m[1], &m[2]);
+        return inline(&format!("{} / {}", &m[1], &m[2]), 120);
     }
-    cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("?").to_string()
+    inline(cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("?"), 80)
 }
 
 pub fn search(query: &str, days: i64, limit: i64) -> anyhow::Result<String> {
@@ -184,7 +198,7 @@ pub fn search(query: &str, days: i64, limit: i64) -> anyhow::Result<String> {
         .unwrap_or_default()
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string();
-    let shown = clean(query, Some(80));
+    let shown = inline(query, 80);
     let c = db()?;
     let mut rows: Vec<(String, String, String, String)> = Vec::new();
     for joiner in [" ", " OR "] {
@@ -226,14 +240,13 @@ pub fn search(query: &str, days: i64, limit: i64) -> anyhow::Result<String> {
         let (title, cwd) = meta.unwrap_or((None, None));
         out.push(format!(
             "• {} — {} — {}",
-            title.unwrap_or_else(|| "Sesión sin título".into()),
+            title.map(|t| inline(&t, 120)).unwrap_or_else(|| "Sesión sin título".into()),
             place(cwd.as_deref()),
-            hits[0].1.chars().take(10).collect::<String>()
+            inline(&hits[0].1.chars().take(10).collect::<String>(), 10)
         ));
         for (role, _, snip) in hits.iter().take(2) {
             let who = if role == "user" { config::owner() } else { "agente".to_string() };
-            let flat = snip.split_whitespace().collect::<Vec<_>>().join(" ");
-            out.push(format!("    {who}: «{}»", truncate(&clean(&flat, None), 260)));
+            out.push(format!("    {who}: «{}»", inline(snip, 260)));
         }
     }
     Ok(out.join("\n"))

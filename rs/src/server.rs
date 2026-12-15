@@ -30,7 +30,11 @@ use crate::{config, history, queue, state};
 
 /// What the model is told about this server when it connects.
 pub fn instructions() -> String {
-    let owner = config::owner();
+    instructions_for(&config::owner())
+}
+
+/// The same text for any owner name; the relay fills in its own copy.
+pub fn instructions_for(owner: &str) -> String {
     format!(
         "Estado de ingeniería de {owner} en Orca (su entorno local de agentes de código). \
 Empieza por orca_now. Usa orca_workspace para el detalle de un workspace y orca_history_search para decisiones \
@@ -104,7 +108,7 @@ pub async fn workspace(a: WorkspaceArgs) -> String {
         Some(d) => state::workspace_detail(&d, &name).unwrap_or_else(|| {
             format!(
                 "No hay ningún workspace que coincida con «{}». Usa orca_now para ver los nombres.",
-                crate::redact::clean(&name, Some(60))
+                crate::redact::inline(&name, 60)
             )
         }),
     }
