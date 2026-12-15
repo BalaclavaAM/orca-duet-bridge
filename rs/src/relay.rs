@@ -6,13 +6,16 @@
 //! while this machine was away are delivered into the local queue, where they
 //! wait for a human like any other.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION, Message};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION, protocol::WebSocketConfig, Message};
 
 use crate::{config, queue, server, state};
 
@@ -21,12 +24,49 @@ const DEAD_AFTER: Duration = Duration::from_secs(50);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(120);
 const WARM_EVERY: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Whatever the relay sends, this machine runs at most this many tools at once
+/// and this many per minute. The rest are answered "busy" without doing work.
+const MAX_CONCURRENT: usize = 6;
+const MAX_PER_MINUTE: u32 = 240;
+const MAX_MAILBOX_ITEMS: usize = 40;
+const SLOT_WAIT: Duration = Duration::from_secs(4);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const BUSY: &str = "Ocupado: demasiadas consultas seguidas. Reintenta en unos segundos.";
+
+/// Messages being handled at once, and the largest one accepted. Beyond that
+/// the relay's messages are dropped unread.
+const MAX_INFLIGHT: usize = 64;
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT);
+static INFLIGHT: Semaphore = Semaphore::const_new(MAX_INFLIGHT);
+static BUDGET: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+
+fn within_budget() -> bool {
+    let mut b = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    match b.as_mut() {
+        Some((start, n)) if start.elapsed() < Duration::from_secs(60) => {
+            *n += 1;
+            *n <= MAX_PER_MINUTE
+        }
+        _ => {
+            *b = Some((Instant::now(), 1));
+            true
+        }
+    }
+}
 
 fn agent_url(base: &str) -> anyhow::Result<String> {
     let base = base.trim().trim_end_matches('/');
     let ws = if let Some(rest) = base.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = base.strip_prefix("http://") {
+        // The token travels in a header: plain HTTP only to this same machine.
+        let host = rest.split('/').next().unwrap_or("");
+        let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+            bail!("la URL del relay debe ser https:// (http:// solo se acepta hacia 127.0.0.1)");
+        }
         format!("ws://{rest}")
     } else {
         bail!("la URL del relay debe empezar por https:// o http://");
@@ -80,14 +120,19 @@ async fn handle(text: String, out: mpsc::Sender<Message>) {
             };
             let args = m.get("args").cloned().unwrap_or_else(|| json!({}));
             let started = Instant::now();
-            let answer = server::run_tool(tool, args).await;
+            let answer = match tokio::time::timeout(SLOT_WAIT, SLOTS.acquire()).await {
+                Ok(Ok(_slot)) if within_budget() => server::run_tool(tool, args).await,
+                _ => BUSY.to_string(),
+            };
             if started.elapsed() > Duration::from_secs(1) {
                 eprintln!("relay: {tool} tardó {} ms", started.elapsed().as_millis());
             }
             let _ = out.send(Message::text(json!({"type": "result", "id": id, "text": answer}).to_string())).await;
         }
         Some("mailbox") => {
-            let items = m.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut items = m.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            items.truncate(MAX_MAILBOX_ITEMS);
+            let Ok(Ok(_slot)) = tokio::time::timeout(SEND_TIMEOUT, SLOTS.acquire()).await else { return };
             if let Ok(keys) = tokio::task::spawn_blocking(move || deliver(items)).await {
                 if !keys.is_empty() {
                     eprintln!("relay: {} propuesta(s) del buzón entregadas a la cola local", keys.len());
@@ -102,7 +147,11 @@ async fn handle(text: String, out: mpsc::Sender<Message>) {
 async fn session(url: &str, token: &str) -> anyhow::Result<()> {
     let mut req = url.into_client_request()?;
     req.headers_mut().insert(AUTHORIZATION, format!("Bearer {token}").parse()?);
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_with_config(
+        req,
+        Some(WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES))),
+        false,
+    ))
         .await
         .context("tiempo de espera al conectar")??;
     eprintln!("relay: conectado");
@@ -118,14 +167,20 @@ async fn session(url: &str, token: &str) -> anyhow::Result<()> {
     let mut last_seen = Instant::now();
     loop {
         tokio::select! {
-            Some(m) = outbox.recv() => tx.send(m).await?,
+            Some(m) = outbox.recv() => tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await.context("el relay dejó de leer")??,
             incoming = rx.next() => match incoming {
                 None => return Ok(()),
                 Some(Err(e)) => return Err(e.into()),
                 Some(Ok(Message::Close(_))) => return Ok(()),
                 Some(Ok(Message::Text(t))) => {
                     last_seen = Instant::now();
-                    tokio::spawn(handle(t.to_string(), out.clone()));
+                    if let Ok(permit) = INFLIGHT.try_acquire() {
+                        let out = out.clone();
+                        tokio::spawn(async move {
+                            handle(t.to_string(), out).await;
+                            drop(permit);
+                        });
+                    }
                 }
                 Some(Ok(_)) => last_seen = Instant::now(),
             },
@@ -133,7 +188,7 @@ async fn session(url: &str, token: &str) -> anyhow::Result<()> {
                 if last_seen.elapsed() > DEAD_AFTER {
                     bail!("el relay dejó de responder");
                 }
-                tx.send(Message::Ping(Default::default())).await?;
+                tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Ping(Default::default()))).await.context("el relay dejó de leer")??;
             }
             _ = snap.tick() => {
                 let out = out.clone();
