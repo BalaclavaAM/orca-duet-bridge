@@ -32,18 +32,19 @@ TOKEN = "test-token-" + "z" * 24
 os.environ.update(
     ORCA_BRIDGE_DATA=str(DATA), ORCA_BRIDGE_ORCA_BIN=str(FAKE / "orca"), ORCA_BRIDGE_TRANSCRIPTS=str(TRANS),
     ORCA_BRIDGE_PORT=str(PORT), ORCA_BRIDGE_TOKEN=TOKEN, ORCA_BRIDGE_ORCA_TIMEOUT="1", ORCA_BRIDGE_STATE_CACHE="0",
-    ORCA_BRIDGE_OWNER="Ada")
+    ORCA_BRIDGE_OWNER="Ada", ORCA_BRIDGE_INDEX_ROOTS="/home/test/orca/workspaces:/home/test/dev")
 
 BIN = Path(os.environ.get("ORCA_BRIDGE_BIN_DIR", str(Path.home() / ".local/bin")))
 SERVER_BIN, CTL_BIN = str(BIN / "orca-bridge"), str(BIN / "orca-bridge-ctl")
 
 
 def run(*args, **kw):
-    return subprocess.run(list(args), capture_output=True, text=True, env=os.environ.copy(), **kw)
+    kw.setdefault("env", os.environ.copy())
+    return subprocess.run(list(args), capture_output=True, text=True, **kw)
 
 
 sys.path.insert(0, str(Path(__file__).parent))
-from secrets_corpus import SECRETS  # noqa: E402
+from secrets_corpus import SECRETS, SHAPES  # noqa: E402
 
 URL = f"http://127.0.0.1:{PORT}/mcp"
 
@@ -94,6 +95,9 @@ def _seed() -> None:
     for name, sec in SECRETS.items():
         lines.append({"type": "user", "cwd": "/home/test/orca/workspaces/backend/fact", "timestamp": ts,
                       "message": {"role": "user", "content": f"para facturacion usa la credencial {name}: {sec} y avisa"}})
+    for i, (text, _) in enumerate(SHAPES.values()):
+        lines.append({"type": "user", "cwd": "/home/test/orca/workspaces/backend/fact", "timestamp": ts,
+                      "message": {"role": "user", "content": f"apunte de facturacion {i} para el despliegue:\n{text}\ny avisa"}})
     lines.append({"type": "assistant", "cwd": "/home/test/orca/workspaces/backend/fact", "timestamp": ts,
                   "message": {"role": "assistant", "content": [
                       {"type": "text", "text": "Decidimos facturar por lote semanal en el ERP, sin reintentos automáticos."},
@@ -195,7 +199,7 @@ class Relay:
         self.proc = subprocess.Popen(
             [str(RELAY_DIR / "node_modules/.bin/wrangler"), "dev", "--ip", "127.0.0.1", "--port", str(RELAY_PORT),
              "--inspector-port", str(_free_port()), "--persist-to", str(ROOT / "relay-state"),
-             "--var", f"CONNECTOR_TOKEN:{CONNECTOR_TOKEN}", "--var", f"AGENT_TOKEN:{AGENT_TOKEN}",
+             "--var", f"CONNECTOR_TOKEN:{CONNECTOR_TOKEN}", "--var", f"AGENT_TOKEN:{AGENT_TOKEN}", "--var", "OWNER:Ada",
              "--show-interactive-dev-session=false"],
             cwd=RELAY_DIR, env=env, stdout=open(self.log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
         for _ in range(300):
