@@ -82,8 +82,27 @@ pub fn tidy_body(s: &str) -> String {
             c => c,
         })
         .collect();
+    // Right-to-left scripts can make a terminal lay a row out in reverse, so
+    // they are shown, stored and sent as visible escapes instead.
+    let rtl = |c: char| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
+    let clean: String = clean.chars().map(|c| if rtl(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect();
     let mut out: Vec<&str> = Vec::new();
-    for l in clean.lines().map(str::trim_end) {
+    // A long run of spaces inside a line would bury the rest behind blank-looking rows.
+    let squeezed: Vec<String> = clean
+        .lines()
+        .map(|l| {
+            let indent: String = l.chars().take_while(|c| *c == ' ').take(40).collect();
+            let (mut rest, mut run) = (String::new(), 0);
+            for ch in l.trim_start_matches(' ').chars() {
+                run = if ch == ' ' { run + 1 } else { 0 };
+                if run <= 4 {
+                    rest.push(ch);
+                }
+            }
+            format!("{indent}{rest}")
+        })
+        .collect();
+    for l in squeezed.iter().map(|l| l.trim_end()) {
         if l.trim().is_empty() && out.last().is_none_or(|p| p.trim().is_empty()) {
             continue;
         }
@@ -182,6 +201,6 @@ pub fn when(secs: f64) -> String {
 
 /// What the cloud side may see about a proposal: its status, never execution output.
 pub fn public_view(p: &Proposal) -> String {
-    let project = p.project.as_ref().map(|x| format!(" · {}", inline(x, 80))).unwrap_or_default();
-    format!("{} · {} · {} · {}{}", p.id, inline(&p.status, 20), when(p.created), inline(&p.title, 100), project)
+    let project = p.project.as_ref().map(|x| format!(" · {}", inline(&tidy_line(x), 80))).unwrap_or_default();
+    format!("{} · {} · {} · {}{}", inline(&p.id, 20), inline(&p.status, 20), when(p.created), inline(&tidy_line(&p.title), 100), project)
 }

@@ -123,7 +123,7 @@ const MIN_COLS: usize = 60;
 /// Rows and columns of the terminal as it is right now, if it can be known and
 /// is big enough to page a proposal without anything scrolling away.
 fn term_size() -> Option<(usize, usize)> {
-    let out = Command::new("stty").arg("size").stdin(Stdio::inherit()).stderr(Stdio::null()).output().ok()?;
+    let out = Command::new(if std::path::Path::new("/usr/bin/stty").exists() { "/usr/bin/stty" } else { "/bin/stty" }).arg("size").stdin(Stdio::inherit()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut it = text.split_whitespace().filter_map(|n| n.parse::<usize>().ok());
     match (it.next(), it.next()) {
@@ -275,8 +275,8 @@ fn run() -> anyhow::Result<u8> {
                 println!("No llegaste al final; sigue pendiente.");
                 return Ok(1);
             }
-            let Some(project) = project.as_deref().map(line).filter(|s| !s.is_empty() && !s.starts_with('-')) else {
-                eprintln!("Falta --project <nombre>: el repositorio donde se lanza lo decides tú, no la propuesta.");
+            let Some(project) = project.as_deref().map(line).filter(|s| !s.is_empty() && !s.starts_with('-') && s.chars().count() <= 50) else {
+                eprintln!("Falta --project <nombre> (hasta 50 caracteres): el repositorio donde se lanza lo decides tú, no la propuesta.");
                 return Ok(2);
             };
             println!("Se lanzará un agente de código en el proyecto:");
