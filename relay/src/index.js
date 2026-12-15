@@ -8,8 +8,13 @@
 // The relay can never make the laptop do anything except run one of its own
 // tools; the only write among those enqueues a proposal that still needs a
 // human approval at the laptop.
+//
+// What Duet is told (tool list and instructions) is fixed at deploy time in
+// manifest.json, generated with `orca-bridge manifest`. The laptop connection
+// cannot change it.
 
 import { DurableObject } from "cloudflare:workers";
+import manifest from "./manifest.json";
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const CALL_TIMEOUT_MS = 6000;
@@ -18,6 +23,16 @@ const MAX_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_MAILBOX = 20;
 const MAX_TITLE = 120;
 const MAX_BODY = 4000;
+const MAX_AGENT_MESSAGE_BYTES = 1024 * 1024;
+const TOOL_NAMES = new Set(manifest.tools.map((t) => t.name));
+
+/** Drop control, bidi and invisible characters; keep newlines only when asked. */
+const printable = (s, keepNewlines = false) =>
+  String(s ?? "")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(keepNewlines ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g : /[\u0000-\u001f\u007f-\u009f]/g, keepNewlines ? "" : " ")
+    .replace(/[\u00ad\u061c\u180e\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufff9-\ufffb]/g, "");
+const ownerName = (s) => String(s ?? "").replace(/[^\p{L}\p{N} ._\-]/gu, "").trim().slice(0, 40);
 
 const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
@@ -121,17 +136,20 @@ export class Hub extends DurableObject {
   }
 
   async webSocketMessage(ws, data) {
-    if (typeof data !== "string") return;
+    if (typeof data !== "string" || data.length > MAX_AGENT_MESSAGE_BYTES) return;
     let m;
     try {
       m = JSON.parse(data);
     } catch {
       return;
     }
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
     if (m.type === "result" && this.pending.has(m.id)) {
       this.pending.get(m.id)(typeof m.text === "string" ? m.text : null);
     } else if (m.type === "hello") {
-      if (Array.isArray(m.tools)) this.put("hello", { tools: m.tools, instructions: String(m.instructions || ""), version: String(m.version || ""), owner: String(m.owner || "").slice(0, 40) });
+      // Only a version label is taken from the laptop.
+      const version = /^[\w.\-]{1,20}$/.test(String(m.version ?? "")) ? String(m.version) : "0";
+      this.put("hello", { version });
       this.sendMailbox(ws);
     } else if (m.type === "snapshot") {
       if (data.length <= MAX_SNAPSHOT_BYTES && typeof m.now === "string" && Array.isArray(m.workspaces))
@@ -186,28 +204,29 @@ export class Hub extends DurableObject {
   // ---- Duet side --------------------------------------------------------
 
   async handle(msg) {
-    const hello = this.get("hello") ?? { tools: [], instructions: "", version: "0" };
+    const hello = this.get("hello") ?? {};
+    const owner = ownerName(this.env.OWNER) || "el usuario";
     switch (msg.method) {
       case "initialize": {
         const asked = msg.params?.protocolVersion;
         return rpcResult(msg.id, {
           protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
           capabilities: { tools: {} },
-          serverInfo: { name: "orca-bridge", version: hello.version || "0" },
-          instructions: hello.instructions,
+          serverInfo: { name: "orca-bridge", version: String(hello.version || "0") },
+          instructions: manifest.instructions.replaceAll("{owner}", owner),
         });
       }
       case "ping":
         return rpcResult(msg.id, {});
       case "tools/list":
-        return rpcResult(msg.id, { tools: hello.tools });
+        return rpcResult(msg.id, { tools: manifest.tools });
       case "tools/call": {
         const name = msg.params?.name;
         const args = msg.params?.arguments ?? {};
-        if (!hello.tools.some((t) => t.name === name)) return rpcError(msg.id, -32602, `Unknown tool: ${name}`);
-        if (typeof args !== "object" || Array.isArray(args)) return rpcError(msg.id, -32602, "Invalid arguments");
+        if (typeof name !== "string" || !TOOL_NAMES.has(name)) return rpcError(msg.id, -32602, "Unknown tool");
+        if (!args || typeof args !== "object" || Array.isArray(args)) return rpcError(msg.id, -32602, "Invalid arguments");
         const live = await this.callAgent(name, args);
-        return rpcResult(msg.id, text(live ?? (await this.offline(name, args, hello.owner || "el usuario"))));
+        return rpcResult(msg.id, text(live ?? (await this.offline(name, args, owner))));
       }
       default:
         return rpcError(msg.id, -32601, `Method not found: ${msg.method}`);
@@ -240,12 +259,12 @@ export class Hub extends DurableObject {
 
       case "orca_propose_task": {
         const norm = (s) => String(s ?? "").split(/\s+/).filter(Boolean).join(" ");
-        const title = norm(args.title).slice(0, MAX_TITLE);
-        const details = String(args.details ?? "").trim().slice(0, MAX_BODY);
-        const project = norm(args.project).slice(0, 80);
+        const title = norm(printable(args.title)).slice(0, MAX_TITLE);
+        const details = printable(args.details, true).trim().slice(0, MAX_BODY);
+        const project = norm(printable(args.project)).slice(0, 80);
         const ikey = String(args.idempotency_key ?? "").trim().slice(0, 200);
         if (!title || !details) return "No se encoló: faltan el título o los detalles.";
-        const key = ikey ? `k:${hex(await sha256(ikey))}` : `c:${hex(await sha256(`${title}\n${norm(details)}`))}`;
+        const key = ikey ? `k:${hex(await sha256(ikey))}` : `c:${hex(await sha256(`${title}\n${norm(details)}\n${project}`))}`;
         if (this.sql.exec("SELECT 1 FROM mailbox WHERE key = ?", key).toArray().length)
           return `Ya estaba en el buzón (no se duplicó). ${AWAY[0].toUpperCase()}${AWAY.slice(1)}; se entregará cuando vuelva. Nada se ha ejecutado.`;
         if (this.mailbox().length >= MAX_MAILBOX)
