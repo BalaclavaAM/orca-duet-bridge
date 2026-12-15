@@ -29,6 +29,7 @@ const TOOL_NAMES = new Set(manifest.tools.map((t) => t.name));
 /** Drop control, bidi and invisible characters; keep newlines only when asked. */
 const printable = (s, keepNewlines = false) =>
   String(s ?? "")
+    .toWellFormed()
     .replace(/[\u2028\u2029]/g, "\n")
     .replace(keepNewlines ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g : /[\u0000-\u001f\u007f-\u009f]/g, keepNewlines ? "" : " ")
     .replace(/[\u00ad\u061c\u180e\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufff9-\ufffb]/g, "");
@@ -152,8 +153,10 @@ export class Hub extends DurableObject {
       this.put("hello", { version });
       this.sendMailbox(ws);
     } else if (m.type === "snapshot") {
-      if (data.length <= MAX_SNAPSHOT_BYTES && typeof m.now === "string" && Array.isArray(m.workspaces))
-        this.put("snapshot", { at: Date.now(), now: m.now, workspaces: m.workspaces });
+      if (data.length <= MAX_SNAPSHOT_BYTES && typeof m.now === "string" && Array.isArray(m.workspaces)) {
+        const ok = (w) => w && typeof w.name === "string" && typeof w.hay === "string" && typeof w.text === "string";
+        this.put("snapshot", { at: Date.now(), now: m.now, workspaces: m.workspaces.filter(ok) });
+      }
       this.sendMailbox(ws); // retry anything the laptop could not take earlier
     } else if (m.type === "ack" && Array.isArray(m.keys)) {
       for (const key of m.keys) this.sql.exec("DELETE FROM mailbox WHERE key = ?", String(key));
@@ -161,7 +164,8 @@ export class Hub extends DurableObject {
   }
 
   webSocketClose(ws) {
-    this.dropPending();
+    // A replaced connection finishing its close must not cancel calls already sent on the new one.
+    if (!this.ctx.getWebSockets().some((o) => o !== ws && o.readyState === WebSocket.OPEN)) this.dropPending();
     try {
       ws.close();
     } catch {}
