@@ -18,7 +18,7 @@ static PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
         (
             "private-key",
-            re(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?s:.*?)-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:\s*[A-Za-z0-9+/=]{20,})*)"),
+            re(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?s:.{0,8000}?)-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:\s*[A-Za-z0-9+/=]{20,})*)"),
         ),
         ("anthropic-key", re(r"\bsk-ant-[A-Za-z0-9_\-]{16,}")),
         ("openai-key", re(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}")),
@@ -66,6 +66,10 @@ static PREFIXED: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
             re(r#"(?im)(?P<pre>(?:^|\s)--?(?:[a-z\-]*password|passwd|pass|token|secret|api-key|apikey|access-key|private-key)(?:=|\s+)["']?)[^\s"'$][^\s"']{2,}"#),
         ),
         ("cli-argument", re(r#"(?i)(?P<pre>\bsshpass\s+-p\s*["']?)[^\s"']+"#)),
+        ("cli-argument", re(r#"(?i)(?P<pre>\bidentified\s+by\s+["'])[^"'\n]+"#)),
+        ("cli-argument", re(r#"(?im)(?P<pre>(?:^|\s)-(?:store|key)pass\s+["']?)[^\s"']+"#)),
+        ("cli-argument", re(r#"(?P<pre>\blogin\b[^\n|;&]*?\s-p\s+["']?)[^\s"'\-][^\s"']*"#)),
+        ("cli-argument", re(r#"(?P<pre>\b(?:curl|http|https)\b[^\n|;&]*?\s-[ua]\s*["']?[A-Za-z0-9_.\-]+:)[^\s"'/][^\s"']*"#)),
         ("cli-argument", re(r#"(?P<pre>\b(?:docker\s+login|htpasswd)\b[^\n|;&]*?\s-p\s+["']?)[^\s"']+"#)),
         ("cli-argument", re(r#"(?P<pre>\bredis-cli\b[^\n|;&]*?\s-a\s+["']?)[^\s"']+"#)),
         ("cli-argument", re(r#"(?P<pre>\bopenssl\b[^\n|;&]*?\s-k\s+["']?)[^\s"']+"#)),
@@ -84,7 +88,7 @@ static PREFIXED: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 });
 
 /// A name that smells like a secret (`DATABASE_PASSWORD`, `client_secret`, `apiKey`, `DB_PASS`...).
-const SECRET_NAME: &str = r"[A-Za-z0-9_.\-]*(?:secret|token|passw(?:or)?d|passphrase|pwd|[_.\-]pass\b|\bpass\b|\bclave\b|\bpw\b|\bkey\b|pgpass|[_.\-]pat\b|[_.\-]salt\b|\bsalt\b|contraseña|api[_\-]?key|[_.\-]key\b|private[_\-]?key|access[_\-]?key|client[_\-]?secret|credential|authorization|\bauth\b|[_.\-]auth\b|signature|cookie|session[_\-]?id|dsn|connection[_\-]?string|totp)[A-Za-z0-9_.\-]*";
+const SECRET_NAME: &str = r"[A-Za-z0-9_.\-]*(?:secret|token|passw(?:or)?d|passphrase|pwd|contrasena|[_.\-]pass\b|\bpass\b|\bclave\b|\bpw\b|pgpass|[_.\-]pat\b|[_.\-]salt\b|\bsalt\b|contraseña|api[_\-]?key|[_.\-]key\b|private[_\-]?key|access[_\-]?key|client[_\-]?secret|credential|authorization|\bauth\b|[_.\-]auth\b|signature|cookie|session[_\-]?id|dsn|connection[_\-]?string|totp)[A-Za-z0-9_.\-]*";
 
 /// Quoted keys first (`"client_secret": "..."`), so an outer `NAME:` cannot swallow the key as its value.
 static QUOTED_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -111,7 +115,7 @@ static STRONG_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
 /// `password is hunter2`, `la clave del wifi es X`, `| password | hunter2 |`,
 /// `password -> X`, `password (prod): X`, `password for ada@db: X`.
 static SPOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?P<name>\b(?:passw(?:or)?d|passphrase|contraseña|clave|pass|pwd|pw))(?P<sep>(?:\s+(?:[\w@.]+\s+){0,3}(?:is|es)\s+|\s*\([^)\n]{0,24}\)\s*[:=]\s*|\s+(?:for|de|para)\s+\S+\s*[:=]\s*|\s*(?:->|→|\|)\s*))(?P<val>[^\s|]{4,})")
+    re(r"(?i)(?P<name>\b(?:passw(?:or)?d|passphrase|contraseña|contrasena|clave|pwd|pw))(?P<sep>(?:\s+(?:[\w@.]+\s+){0,3}(?:is|es)\s+|\s*\([^)\n]{0,24}\)\s*[:=]\s*|\s+(?:for|de|para)\s+\S+\s*[:=]\s*|\s*(?:->|→|\|)\s*))(?P<val>[^\s|]{4,})")
 });
 /// netrc style: `password hunter2`.
 static SPOKEN_BARE: LazyLock<Regex> = LazyLock::new(|| {
@@ -131,10 +135,10 @@ static NOT_A_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A candidate token, with the prefix that marks it as a published digest rather than a secret.
 static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?i)(?P<pfx>base64,|sha(?:1|256|384|512)[:\-]|md5(?:sum)?:?\s+|checksum\s*[:=]\s*"?|digest\s*[:=]\s*"?|h1:|--hash=\S*:)?(?P<tok>[A-Za-z0-9+/=_\-]{20,})"#)
+    re(r#"(?i)(?P<pfx>base64,|sha(?:1|256|384|512)[:\-]|md5(?:sum)?:?\s+|checksum\s*[:=]\s*"?|digest\s*[:=]\s*"?|h1:|--hash=\S*:|(?:trace|span|request|correlation)_?id\s*[:=]\s*"?|etag:\s*"?)?(?P<tok>[A-Za-z0-9+/=_\-]{20,})"#)
 });
 static CODE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^(?:[A-Za-z_$][\w$]*(?:\.[\w$]+)+[,;)]*|[A-Za-z_][\w]*[,)]+|\$.*|=.*|<.*)$")
+    re(r"^(?:[A-Za-z_$][\w$]*(?:\.[\w$]+)+[,;)]*|[A-Za-z_][\w]*[,)]+|\$\{?[A-Za-z_]\w*\}?[;,]?|=.*|<.*|&.*|[A-Za-z_]\w*<.*)$")
 });
 static INTEGRITY: LazyLock<Regex> = LazyLock::new(|| re(r"^sha(?:1|256|384|512)-"));
 static UUID: LazyLock<Regex> =
@@ -234,10 +238,32 @@ fn mask_if(c: &Captures) -> String {
         && (v.starts_with(['/', '~']) || v.contains('(') || v.contains('[') || CODE_VALUE.is_match(v)
             || WORDS.contains(&bare.to_lowercase().as_str()));
     let plain_word = !quoted && bare.chars().count() <= 12 && bare.chars().all(|ch| ch.is_lowercase());
-    // `$VAR` and `${VAR}` are references to a secret, not the secret.
-    let reference = v.starts_with('$') && v[1..].trim_start_matches('{').chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
-    if code || reference {
+    let name = &c["name"];
+    // `DB_PASS=perrogatocasa`: an environment-style assignment to a secret-like
+    // name is masked whatever the value looks like, unless it is a number, a
+    // reference to another variable, or the name says it is not the secret itself.
+    let upper = name.to_uppercase();
+    let env_style = c["sep"].trim() == "="
+        && name.len() >= 4
+        && name.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+        && !["_URL", "_URI", "_NAME", "_PATH", "_FILE", "_ID", "_HEADER", "_TTL", "_EXPIRY"].iter().any(|s| upper.ends_with(s))
+        && !bare.chars().all(|ch| ch.is_ascii_digit());
+    // An identifier in snake_case or camelCase is a variable, not a literal.
+    let identifier = !quoted
+        && !env_style
+        && bare.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && (bare.contains('_') || bare.chars().skip(1).any(|ch| ch.is_ascii_uppercase()));
+    // `$VAR` or `${VAR}` and nothing else is a reference to a secret, not the secret.
+    let reference = v.strip_prefix('$').is_some_and(|r| {
+        let r = r.strip_prefix('{').map(|x| x.trim_end_matches('}')).unwrap_or(r);
+        !r.is_empty() && r.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') && !r.starts_with(|ch: char| ch.is_ascii_digit())
+            && r.chars().all(|ch| !ch.is_ascii_lowercase())
+    });
+    if code || identifier || reference {
         return c[0].to_string();
+    }
+    if env_style {
+        return mask(c);
     }
     if (STRONG_NAME.is_match(&c["name"]) && !plain_word) || opaque(v) { mask(c) } else { c[0].to_string() }
 }
@@ -268,7 +294,7 @@ pub fn strip_controls(s: &str, keep_newlines: bool) -> String {
             // overlays that strike through or cover the text they follow
             '\u{0334}'..='\u{0338}' | '\u{20D0}'..='\u{20FF}' => {}
             '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' => {}
-            '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}' => {}
+            '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{13430}'..='\u{1343F}' => {}
             c => out.push(c),
         }
     }

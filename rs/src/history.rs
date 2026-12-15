@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Bump when what gets indexed changes: the index is rebuilt from the transcripts.
-const INDEX_VERSION: i64 = 3;
+const INDEX_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER NOT NULL, mtime REAL NOT NULL);
